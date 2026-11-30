@@ -25,10 +25,10 @@
 #
 # The third way (step 4, being built): a local Kubernetes cluster.
 #   make k8s-up                  → start the minikube cluster "todo"
-#   make k8s-images              → build the auth + todo images, copy them into the cluster
+#   make k8s-images              → build the four service images, copy them into the cluster
 #   make k8s-apply               → apply the YAML files in deploy/k8s/ to it
 #   make k8s-status              → what runs in the cluster?
-#   make k8s-forward             → reach auth/todo from the Mac (localhost:18081 / :18082)
+#   make k8s-forward             → open the app from the Mac: http://localhost:13000
 #   make k8s-psql                → psql shell in the cluster's Postgres (admin)
 #   make k8s-down                → stop the cluster (everything is kept)
 #   make k8s-delete              → delete the cluster and its data
@@ -148,8 +148,8 @@ logs:
 K8S_PROFILE := todo
 K8S_DIR     := deploy/k8s
 KUBECTL     := kubectl --context $(K8S_PROFILE)
-# The services that run in the cluster so far (step 4b).
-K8S_SERVICES := auth todo
+# Our four services. Each one has deploy/k8s/<name>.yaml and an image todo-<name>:local.
+K8S_SERVICES := auth todo agent web
 
 .PHONY: k8s-up k8s-images k8s-apply k8s-status k8s-forward k8s-psql k8s-down k8s-delete
 
@@ -165,10 +165,18 @@ k8s-up:
 #  Never in auth.yaml), then `minikube image load` copies the image in.
 #  If the Deployments already exist, `rollout restart` replaces their
 #  pods one by one, so they start the new image.
+#  Build folders (the same as compose.yaml): the Go services from the
+#  repo root (they need libs/go), the agent and web from their own folder.
+#  Only one service: make k8s-images K8S_SERVICES=agent
 k8s-images:
 	@for svc in $(K8S_SERVICES); do \
+		case $$svc in \
+			auth|todo) build="-f services/$$svc/Dockerfile ." ;; \
+			agent)     build="services/agent" ;; \
+			web)       build="web" ;; \
+		esac; \
 		echo "→ $$svc: build"; \
-		docker build -q -f services/$$svc/Dockerfile -t todo-$$svc:local . >/dev/null || exit 1; \
+		docker build -q -t todo-$$svc:local $$build >/dev/null || exit 1; \
 		echo "→ $$svc: copy into the cluster"; \
 		minikube -p $(K8S_PROFILE) image load --overwrite=true todo-$$svc:local || exit 1; \
 		if $(KUBECTL) -n todo get deployment $$svc >/dev/null 2>&1; then \
@@ -182,14 +190,15 @@ k8s-images:
 #  is missing, changes what differs, leaves the rest alone. Safe to repeat.
 #  0. Stop early if the images aren't in the cluster yet.
 #  1. The namespace first — everything else goes into it.
-#  2. Two objects made from files instead of YAML in deploy/k8s/.
+#  2. Three objects made from files instead of YAML in deploy/k8s/.
 #     `kubectl create … --dry-run=client -o yaml` only PRINTS the
 #     object as YAML; `apply -f -` reads that YAML and applies it (so
 #     re-running updates it instead of failing with "already exists").
 #     - ConfigMap postgres-init  ← db/init.sql
-#     - Secret jwt               ← the JWT_SECRET line of services/auth/.env.
-#       It goes through a pipe (--from-env-file=/dev/stdin), so the
-#       secret never appears on a command line or in git.
+#     - Secret jwt               ← the JWT_SECRET line of services/auth/.env
+#     - Secret openrouter        ← the OPENROUTER_API_KEY line of services/agent/.env
+#     The secrets go through a pipe (--from-env-file=/dev/stdin), so
+#     they never appear on a command line or in git.
 #  3. Every YAML file in deploy/k8s/.
 #  4. Wait for Postgres, then for each service.
 k8s-apply:
@@ -198,9 +207,12 @@ k8s-apply:
 		{ echo "✗ The image todo-$$svc:local is not in the cluster. Run: make k8s-images"; exit 1; }; \
 	done
 	@grep -q '^JWT_SECRET=' services/auth/.env || { echo "✗ services/auth/.env has no JWT_SECRET (see services/auth/README.md)"; exit 1; }
+	@grep -q '^OPENROUTER_API_KEY=..' services/agent/.env && ! grep -q '^OPENROUTER_API_KEY=change-me' services/agent/.env || \
+		{ echo "✗ services/agent/.env has no OPENROUTER_API_KEY (see services/agent/README.md)"; exit 1; }
 	@$(KUBECTL) apply -f $(K8S_DIR)/namespace.yaml
 	@$(KUBECTL) -n todo create configmap postgres-init --from-file=init.sql=db/init.sql --dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@grep '^JWT_SECRET=' services/auth/.env | $(KUBECTL) -n todo create secret generic jwt --from-env-file=/dev/stdin --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@grep '^OPENROUTER_API_KEY=' services/agent/.env | $(KUBECTL) -n todo create secret generic openrouter --from-env-file=/dev/stdin --dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@$(KUBECTL) apply -f $(K8S_DIR)/
 	@$(KUBECTL) -n todo rollout status statefulset/postgres --timeout=300s
 	@for svc in $(K8S_SERVICES); do $(KUBECTL) -n todo rollout status deployment/$$svc --timeout=180s || exit 1; done
@@ -210,15 +222,18 @@ k8s-apply:
 k8s-status:
 	@$(KUBECTL) -n todo get deployments,pods,services,persistentvolumeclaims
 
-## k8s-forward: reach auth and todo from your Mac: localhost:18081 → auth, :18082 → todo (Ctrl+C stops)
+## k8s-forward: reach the cluster from your Mac: web on localhost:13000, auth/todo/agent on :18081/:18082/:18083 (Ctrl+C stops)
 #  The Services only exist INSIDE the cluster. `port-forward` opens a
-#  tunnel from a port on your Mac to a Service. Ports 18081/18082, not
-#  8081/8082, so it can run next to the native services.
+#  tunnel from a port on your Mac to a Service. A "1" in front of the
+#  usual port (13000, 18081, …), so it can run next to the native
+#  services. The browser only needs web; the other three are for curl.
 k8s-forward:
-	@echo "→ auth: http://localhost:18081   todo: http://localhost:18082   (Ctrl+C to stop)"
-	@$(KUBECTL) -n todo port-forward service/auth 18081:8081 & \
-	$(KUBECTL) -n todo port-forward service/todo 18082:8082; \
-	kill %1 2>/dev/null
+	@echo "→ open http://localhost:13000   (auth :18081 · todo :18082 · agent :18083 · Ctrl+C to stop)"
+	@$(KUBECTL) -n todo port-forward service/auth 18081:8081 >/dev/null & \
+	$(KUBECTL) -n todo port-forward service/todo 18082:8082 >/dev/null & \
+	$(KUBECTL) -n todo port-forward service/agent 18083:8083 >/dev/null & \
+	$(KUBECTL) -n todo port-forward service/web 13000:3000; \
+	kill %1 %2 %3 2>/dev/null
 
 ## k8s-psql: psql shell in the cluster's Postgres, as the admin user (try \l)
 k8s-psql:

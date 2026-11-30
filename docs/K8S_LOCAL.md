@@ -4,26 +4,30 @@ The third way to run the system (after native and compose, see
 `docs/LOCAL_DEV.md`): a real Kubernetes cluster on your Mac. It is
 being built in step 4 of the roadmap, one piece at a time.
 
-**Where we are (step 4b):** Postgres, auth and todo run in the
-cluster. The agent and web follow in 4c, one entry point for the
-browser in 4d. Until then, use `make dev` or `make up` to actually
-use the app — or mix: see [auth and todo](#auth-and-todo-deployments).
+**Where we are (step 4c):** the whole system runs in the cluster —
+Postgres, auth, todo, the agent and web. You open it through a tunnel
+(`make k8s-forward`, then http://localhost:13000); step 4d gives it a
+real entry point.
 
 ## The commands
 
 ```bash
 make k8s-up        # start the cluster (first time: a few minutes)
-make k8s-images    # build the auth + todo images and copy them into the cluster
+make k8s-images    # build the four service images and copy them into the cluster
 make k8s-apply     # send our YAML files to the cluster, wait until every pod is ready
 make k8s-status    # what is running?
-make k8s-forward   # reach auth / todo from your Mac: localhost:18081 / :18082
+make k8s-forward   # open the app: http://localhost:13000 (Ctrl+C stops)
 make k8s-psql      # psql shell in the cluster's Postgres — try \l
 make k8s-down      # stop the cluster; everything is kept
 make k8s-delete    # delete the cluster and its data
 ```
 
-The first time: `make k8s-up`, `make k8s-images`, `make k8s-apply`.
-After changing Go code: `make k8s-images` again (it replaces the pods).
+The first time: `make k8s-up`, `make k8s-images`, `make k8s-apply`,
+`make k8s-forward`, then open http://localhost:13000 and register —
+the cluster has its own database, so your usual account isn't there.
+
+After changing code: `make k8s-images` again (it replaces the pods;
+only one service: `make k8s-images K8S_SERVICES=agent`).
 After changing a YAML file: `make k8s-apply` again.
 
 ## What a cluster is, and which one we use
@@ -54,16 +58,19 @@ deploy/k8s/
 ├── storageclass.yaml   StorageClass standard-retain: what kind of disk the PVCs get
 ├── postgres.yaml       Secret + ConfigMap (scripts) + headless Service + StatefulSet
 ├── auth.yaml           ConfigMap + Secret (database) + Deployment + Service
-└── todo.yaml           the same for todo
+├── todo.yaml           the same for todo
+├── agent.yaml          the same for the agent
+└── web.yaml            ConfigMap (the three addresses) + Deployment + Service
 ```
 
-Two objects are not in any file, because `make k8s-apply` makes them
+Three objects are not in any file, because `make k8s-apply` makes them
 from files you already have:
 
 | Object | Made from | Why not a YAML file |
 |---|---|---|
 | ConfigMap `postgres-init` | `db/init.sql` | The SQL stays in one place |
 | Secret `jwt` | the `JWT_SECRET` line of `services/auth/.env` | A real secret never goes in git |
+| Secret `openrouter` | the `OPENROUTER_API_KEY` line of `services/agent/.env` | The same |
 
 ## Postgres: one primary, two standbys
 
@@ -193,7 +200,7 @@ very first start (a new cluster) you see it in the logs — one pod says
 
 ```bash
 kubectl -n todo logs deployment/auth      # one of the two pods
-kubectl -n todo logs -l app=auth          # both
+kubectl -n todo logs -l app=auth --prefix --tail=-1 | grep -i "migration\|schema"   # both pods
 ```
 
 ### Try it
@@ -216,14 +223,6 @@ trying things out. It always sticks to **one** pod (if that pod is
 deleted, restart the forward). Real traffic will come in through one
 entry point in step 4d.
 
-**Mix the ways:** run web and the agent natively, and let them use
-auth and todo in the cluster. With `make k8s-forward` running, set
-`AUTH_URL=http://localhost:18081` and `TODO_URL=http://localhost:18082`
-in `web/.env.local` (and `TODO_URL` in `services/agent/.env`), restart
-them, and log in at http://localhost:3000. The cluster has its own
-database, so register a new account there. Change the URLs back
-afterwards.
-
 ### Watch Kubernetes fix things
 
 ```bash
@@ -234,6 +233,70 @@ kubectl -n todo scale deployment todo --replicas=3    # a third copy
 kubectl -n todo scale deployment todo --replicas=2    # back (next apply resets it anyway)
 ```
 
+## agent and web: the whole system
+
+`agent.yaml` is built like `auth.yaml`. `web.yaml` is smaller: web
+has no database and no secrets, only a ConfigMap with the three
+addresses its `proxy.ts` forwards to.
+
+```
+browser ── localhost:13000 (tunnel) ──▶ web ──▶ auth:8081
+                                            ──▶ todo:8082
+                                            ──▶ agent:8083 ──▶ todo:8082
+                                                           ──▶ OpenRouter (internet)
+```
+
+Everything after the tunnel happens inside the cluster, by Service
+name — the same names compose used (`http://todo:8082`), which is why
+the services need no code change.
+
+Open http://localhost:13000, register, add a todo, and chat. Then
+watch the pods do the work:
+
+```bash
+kubectl -n todo logs -l app=web --tail=5      # the page loads
+kubectl -n todo logs -l app=agent --tail=5    # the chat, and its calls to todo
+```
+
+### Two agent pods, one memory
+
+A chat's history, the pending "Confirm" deletes and the rate limits
+all live in Postgres, not inside the agent process. So it doesn't
+matter which agent pod answers — try it:
+
+```bash
+# 1. in the chat: "Remember the code word: mango"
+kubectl -n todo logs -l app=agent --prefix --tail=-1 --since=1m | grep agent/chat   # which pod answered
+kubectl -n todo delete pod <that pod>                              # gone
+# 2. in the chat: "What was the code word?"  → "Mango", from the other pod
+```
+
+This is why the roadmap said "agent memory in Postgres, so any
+replica can serve any request" back in step 2.
+
+### Why one pod gets all the requests
+
+`kubectl -n todo logs -l app=agent` usually shows one agent pod doing
+all the chats. A normal Service spreads **connections**, not single
+requests — and web keeps one connection to the agent open and reuses
+it. New connections (after a pod restart, from another web pod) can
+land on the other pod. Real request-by-request balancing needs a
+service mesh (Linkerd, on the roadmap under "Later").
+
+### The secrets
+
+The agent gets four sets of environment variables: its ConfigMap,
+`agent-db` (its database address), `jwt` and `openrouter`. The last
+two come from your `.env` files via `make k8s-apply`. Check that one
+arrived without printing it:
+
+```bash
+kubectl -n todo get secret openrouter    # DATA 1 = one key inside
+```
+
+After changing `OPENROUTER_API_KEY` in `services/agent/.env`: run
+`make k8s-apply`, then `kubectl -n todo rollout restart deployment/agent`.
+
 ## The same thing in compose and in Kubernetes
 
 Every file has comments; here is the map from what you already know:
@@ -241,7 +304,7 @@ Every file has comments; here is the map from what you already know:
 | compose.yaml | Kubernetes | What it is |
 |---|---|---|
 | the project name `todo` | `Namespace` todo | A "folder" for everything of ours |
-| `image:` + container settings | a **pod**, created by a `StatefulSet` (Postgres) or a `Deployment` (auth, todo) | The running container |
+| `image:` + container settings | a **pod**, created by a `StatefulSet` (Postgres) or a `Deployment` (auth, todo, agent, web) | The running container |
 | the service name as hostname (`postgres`, `todo`) | a `Service` with that name | A fixed address in front of pods |
 | `env_file:` + `environment:` | `ConfigMap` (plain settings) + `Secret` (passwords), via `envFrom` | Settings handed to the container |
 | the named volume | `PersistentVolumeClaim` | A disk that outlives the container |
@@ -304,7 +367,11 @@ kubectl get namespaces                       # ours and the cluster's own (kube-
 - `make k8s-images` hanging on "copy into the cluster" for minutes
   (seen once, right after the cluster had started): press Ctrl+C and
   run it again.
-- `JWT_SECRET` in the cluster comes from `services/auth/.env`. After
+- `JWT_SECRET` (and `OPENROUTER_API_KEY`) in the cluster come from the `.env` files. After
   changing it there, run `make k8s-apply` and then
-  `kubectl -n todo rollout restart deployment/auth deployment/todo`
+  `kubectl -n todo rollout restart deployment/auth deployment/todo deployment/agent`
   (pods read environment variables only when they start).
+- `kubectl logs -l app=…` (several pods at once) shows only the **last
+  10 lines** of each pod, and the probes write a line every few
+  seconds. Add `--tail=-1` for everything, and `--prefix` to see which
+  pod wrote each line.

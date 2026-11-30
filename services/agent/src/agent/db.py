@@ -24,7 +24,9 @@ log = get_logger(__name__)
 async def open_pool(settings: Settings) -> AsyncConnectionPool:
     """Open the pool and wait until it really connects.
 
-    If the database is unreachable, startup fails right here with a
+    If the database is still unreachable after DB_CONNECT_WAIT_SECONDS
+    (default 60: on Kubernetes the database may start later than this
+    service; the pool keeps retrying meanwhile), startup fails with a
     clear error — like the Go services. Better to crash at start than to
     look "up" and fail every request.
     """
@@ -40,7 +42,7 @@ async def open_pool(settings: Settings) -> AsyncConnectionPool:
         open=False,  # open explicitly below, so we can wait for it
     )
     log.info("connecting to database", extra={"action": "db_connect"})
-    await pool.open(wait=True, timeout=10)
+    await pool.open(wait=True, timeout=settings.db_connect_wait_seconds)
     log.info(
         "database connected",
         extra={"action": "db_connected", "min_conns": pool.min_size, "max_conns": pool.max_size},

@@ -1,0 +1,146 @@
+# ============================================================
+# agent.yaml — the Python agent service in the cluster (step 4c).
+#
+# The same four objects as auth.yaml and todo.yaml (auth.yaml
+# explains each part in detail):
+#
+#   ConfigMap   agent-config   settings that are NOT secret
+#   Secret      agent-db       how to reach its database
+#   Deployment  agent          two pods running the todo-agent image
+#   Service     agent          the fixed address agent:8083
+#
+# Plus two Secrets that are NOT in a file, because they hold real
+# secrets — `make k8s-apply` creates them from your .env files:
+#   jwt          JWT_SECRET          (from services/auth/.env)
+#   openrouter   OPENROUTER_API_KEY  (from services/agent/.env)
+#
+# The agent is the only service that calls another one: its tools
+# call the todo service at http://todo:8082 — the todo Service's
+# name, exactly like in compose.
+# ============================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-config
+  namespace: todo
+data:
+  HOST: 0.0.0.0
+  PORT: "8083"
+  # production: no auto-reload and no /docs page.
+  ENV: production
+  LOG_LEVEL: info
+  LOG_FORMAT: json
+  DB_MIN_CONNS: "1"
+  DB_MAX_CONNS: "5"
+  # The only service-to-service call: the agent's tools → todo.
+  # A normal Service, so any of the todo pods may answer.
+  TODO_URL: http://todo:8082
+  API_TIMEOUT_SECONDS: "10"
+  # The LLM. Which model, how many steps per message, and the
+  # per-user guardrails (step 2i). The same defaults as .env.example.
+  AGENT_MODEL: anthropic/claude-sonnet-5.5
+  AGENT_MAX_STEPS: "20"
+  CHAT_MESSAGES_PER_HOUR: "30"
+  DAILY_COST_LIMIT_USD: "0.50"
+---
+# Writes go to the primary, postgres-0.postgres (see auth.yaml).
+# The Python driver uses the "postgresql://" spelling.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agent-db
+  namespace: todo
+stringData:
+  DATABASE_URL: postgresql://agent:agent@postgres-0.postgres:5432/agent_db
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent
+  namespace: todo
+spec:
+  # Two copies are safe: conversations, pending "Confirm" actions and
+  # the rate limits all live in Postgres, not in the process — so any
+  # pod can answer any message (ROADMAP: "agent memory in Postgres").
+  replicas: 2
+  selector:
+    matchLabels:
+      app: agent
+  template:
+    metadata:
+      labels:
+        app: agent
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: todo-agent:local       # loaded by `make k8s-images`
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8083
+          envFrom:
+            - configMapRef:
+                name: agent-config
+            - secretRef:
+                name: agent-db
+            - secretRef:
+                name: jwt
+            - secretRef:
+                name: openrouter
+          startupProbe:                 # finished starting? (waits up to 60s for Postgres)
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:               # database reachable? (else: no traffic)
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:                # process alive? (else: restart)
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          # Python needs more memory than the Go services. A chat waits
+          # on the LLM most of the time, so little CPU.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The root filesystem is read-only; Python libraries may still
+        # want a scratch folder. emptyDir = an empty folder that lives
+        # as long as the pod (like `tmpfs: /tmp` in compose.yaml).
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent
+  namespace: todo
+spec:
+  selector:
+    app: agent
+  ports:
+    - name: http
+      port: 8083
+      targetPort: http

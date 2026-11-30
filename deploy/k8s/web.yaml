@@ -1,0 +1,113 @@
+# ============================================================
+# web.yaml — the Next.js frontend in the cluster (step 4c).
+#
+# Three objects — web has no database and no secrets:
+#
+#   ConfigMap   web-config   the three addresses proxy.ts forwards to
+#   Deployment  web          two pods running the todo-web image
+#   Service     web          the fixed address web:3000
+#
+# web is the only part the browser talks to. Its proxy.ts forwards
+# /api/v1/auth/... to auth, /api/v1/todos/... to todo and
+# /api/v1/agent/... to the agent — here by their Service names, so
+# those requests never leave the cluster.
+#
+# From your Mac: `make k8s-forward`, then http://localhost:13000
+# (step 4d replaces that tunnel with a real entry point).
+# ============================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+  namespace: todo
+data:
+  # proxy.ts reads these when the server starts — not baked into the
+  # image, so the same image works natively, in compose and here.
+  AUTH_URL: http://auth:8081
+  TODO_URL: http://todo:8082
+  AGENT_URL: http://agent:8083
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: todo
+spec:
+  # Two copies: web keeps no state. The login token lives in the
+  # browser, so any pod can serve any page or request.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: todo-web:local         # loaded by `make k8s-images`
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: web-config
+          # web has no /health endpoint; the login page is the cheapest
+          # page that proves the server works (same as its Dockerfile
+          # HEALTHCHECK). web doesn't wait for anything at start, and
+          # it doesn't check the other services: if auth is down, web is
+          # still "ready" and shows "Cannot reach the auth service".
+          startupProbe:
+            httpGet:
+              path: /login
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /login
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /login
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp                     # scratch folder, see agent.yaml
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: todo
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http

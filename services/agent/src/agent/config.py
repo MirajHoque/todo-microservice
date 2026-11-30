@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://agent:agent@localhost:5433/agent_db"
     db_min_conns: int = 1
     db_max_conns: int = 10  # a chat holds one connection while it runs (see routes/chat.py)
+    # How long startup keeps trying while the database is not reachable
+    # yet (on Kubernetes all pods start together; same as Wait in the Go
+    # services, libs/go/postgres). After that, startup fails.
+    db_connect_wait_seconds: float = Field(default=60.0, gt=0)
 
     # Auth — the SAME secret the auth service signs tokens with (HS256, shared
     # secret; see ROADMAP "Auth"). No default on purpose: without it the

@@ -22,6 +22,14 @@
 #   make ps                      → what is running, and is it healthy?
 #   make logs                    → follow all logs (make logs SERVICE=auth for one)
 #   make down                    → stop and remove the containers (data is kept)
+#
+# The third way (step 4, being built): a local Kubernetes cluster.
+#   make k8s-up                  → start the minikube cluster "todo"
+#   make k8s-apply               → apply the YAML files in deploy/k8s/ to it
+#   make k8s-status              → what runs in the cluster?
+#   make k8s-psql                → psql shell in the cluster's Postgres (admin)
+#   make k8s-down                → stop the cluster (everything is kept)
+#   make k8s-delete              → delete the cluster and its data
 # ============================================================
 
 SERVICE ?= todo
@@ -124,6 +132,56 @@ ps:
 #  (not $(SERVICE): that defaults to "todo" for `make svc`)
 logs:
 	docker compose logs -f $(if $(filter command line,$(origin SERVICE)),$(SERVICE))
+
+# ── Local Kubernetes (minikube) ──────────────────────────────
+# minikube runs a one-node Kubernetes cluster on your Mac. We use our
+# own PROFILE (= our own cluster) called "todo", so a cluster you
+# already have (the default profile "minikube") is never touched.
+#
+# kubectl talks to whichever cluster the "current context" points
+# at. Every command here names the context explicitly, so it can
+# never hit another cluster by accident (later there will be AKS too).
+K8S_PROFILE := todo
+K8S_DIR     := deploy/k8s
+KUBECTL     := kubectl --context $(K8S_PROFILE)
+
+.PHONY: k8s-up k8s-apply k8s-status k8s-psql k8s-down k8s-delete
+
+## k8s-up: start the local Kubernetes cluster (creates it the first time; takes a few minutes then)
+k8s-up:
+	minikube start -p $(K8S_PROFILE)
+	@echo "✓ Cluster '$(K8S_PROFILE)' is running. Next: make k8s-apply"
+
+## k8s-apply: create/update everything in the cluster, then wait until all three Postgres pods are ready
+#  `apply` = "make the cluster look like these files": creates what
+#  is missing, changes what differs, leaves the rest alone. Safe to repeat.
+#  1. The namespace first — everything else goes into it.
+#  2. The ConfigMap with db/init.sql. `create configmap --from-file`
+#     builds it from the file; `--dry-run=client -o yaml` only PRINTS
+#     it as YAML, and `apply -f -` reads that YAML and applies it
+#     (so re-running updates it instead of failing with "already exists").
+#  3. Every YAML file in deploy/k8s/.
+k8s-apply:
+	@$(KUBECTL) apply -f $(K8S_DIR)/namespace.yaml
+	@$(KUBECTL) -n todo create configmap postgres-init --from-file=init.sql=db/init.sql --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@$(KUBECTL) apply -f $(K8S_DIR)/
+	@$(KUBECTL) -n todo rollout status statefulset/postgres --timeout=300s
+
+## k8s-status: pods, services and disks in the todo namespace
+k8s-status:
+	@$(KUBECTL) -n todo get pods,services,persistentvolumeclaims
+
+## k8s-psql: psql shell in the cluster's Postgres, as the admin user (try \l)
+k8s-psql:
+	$(KUBECTL) -n todo exec -it postgres-0 -- psql -U todo -d todo
+
+## k8s-down: stop the cluster (pods and data are kept; make k8s-up brings them back)
+k8s-down:
+	minikube stop -p $(K8S_PROFILE)
+
+## k8s-delete: delete the cluster AND everything in it, including the database's data
+k8s-delete:
+	minikube delete -p $(K8S_PROFILE)
 
 ## svc: run a Makefile target in one service (SERVICE=todo CMD=test)
 svc:

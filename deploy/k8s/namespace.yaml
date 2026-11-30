@@ -1,0 +1,18 @@
+# ============================================================
+# namespace.yaml — a "folder" inside the cluster for our system.
+#
+# Everything we deploy (Postgres, auth, todo, agent, web) lives in
+# the namespace "todo". Why not the "default" namespace?
+#   - `kubectl get pods -n todo` shows only our things
+#   - names can't clash with anything else in the cluster
+#   - deleting the namespace removes everything of ours at once
+#
+# Every Kubernetes file has the same four top-level parts:
+#   apiVersion + kind → WHAT kind of object this is
+#   metadata          → its name (and labels)
+#   spec              → what we want (a Namespace needs none)
+# ============================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: todo

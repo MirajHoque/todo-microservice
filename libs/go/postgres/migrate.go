@@ -16,6 +16,14 @@
 // The .sql files live in the service (services/<name>/migrations) and
 // are passed in as migrationsFS. Each service's database gets its own
 // schema_migrations table, so services never see each other's files.
+//
+// SEVERAL COPIES STARTING AT ONCE (step 4b)
+// On Kubernetes a service runs as several pods, and they all start at
+// the same moment — so they would all run the same new migration at
+// once, and all but one would crash. Migrate therefore first takes a
+// Postgres ADVISORY LOCK: a named lock that only one connection can
+// hold. The first pod gets it and migrates; the others wait, then see
+// that every file is already in schema_migrations and skip them.
 package postgres
 
 import (
@@ -29,13 +37,36 @@ import (
 	"github.com/MirajHoque/todo-microservice/libs/go/logger"
 )
 
+// migrationLockID names the advisory lock. Any fixed number works; it
+// only has to be the same in every copy of a service. Each service has
+// its own database, so services never wait for each other.
+const migrationLockID int64 = 727_001
+
 // Migrate runs all SQL files in migrationsFS that have not been run yet.
 // Files are run in alphabetical order — which matches the 001_, 002_
 // numbering convention.
 func (db *DB) Migrate(ctx context.Context, migrationsFS fs.FS, log *slog.Logger) error {
+	// Only one copy of the service migrates at a time (see the header).
+	// An advisory lock belongs to the CONNECTION that took it, so we
+	// borrow one connection from the pool and keep it until the end.
+	// pg_advisory_lock waits until the lock is free; the lock is
+	// released by pg_advisory_unlock — or by Postgres itself if the
+	// connection dies, so a crashed pod can never leave it locked.
+	conn, err := db.Pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate: acquire connection: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockID); err != nil {
+		return fmt.Errorf("migrate: take lock: %w", err)
+	}
+	// context.Background(): unlock even if ctx was cancelled meanwhile.
+	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockID)
+
 	// Create the tracking table if it doesn't exist yet.
 	// This is idempotent — safe to run every startup.
-	_, err := db.Pool.Exec(ctx, `
+	_, err = db.Pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			filename   TEXT        PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

@@ -75,6 +75,9 @@ func main() {
 		MaxConns:    cfg.DBMaxConns,
 		MinConns:    cfg.DBMinConns,
 		MaxConnIdle: cfg.DBMaxConnIdle,
+		// Keep trying for up to a minute if Postgres is not up yet
+		// (on Kubernetes the pods start together, see libs/go/postgres).
+		Wait: 60 * time.Second,
 	}, log)
 	if err != nil {
 		log.Error("failed to connect to database",

@@ -1,0 +1,173 @@
+# ============================================================
+# auth.yaml — the auth service in the cluster (step 4b).
+#
+# Four objects, the same pattern for every one of our services:
+#
+#   ConfigMap   auth-config   settings that are NOT secret
+#   Secret      auth-db       how to reach its database
+#   Deployment  auth          two pods running the todo-auth image
+#   Service     auth          the fixed address auth:8081
+#
+# One more object is used but is NOT in a file: the Secret "jwt"
+# with JWT_SECRET. That value is a real secret, so it never goes in
+# git: `make k8s-apply` creates it from your services/auth/.env.
+#
+# The same settings as `make dev` and compose — only the source
+# differs: there they come from .env, here from ConfigMap + Secrets.
+# ============================================================
+
+# ── ConfigMap: plain settings ────────────────────────────────
+# Every key becomes an environment variable (envFrom below).
+# Values must be strings, hence the quotes around numbers.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: auth-config
+  namespace: todo
+data:
+  PORT: "8081"
+  ENV: production
+  LOG_LEVEL: info
+  LOG_FORMAT: json
+  JWT_EXPIRY: 24h
+  BCRYPT_COST: "12"
+  # Per pod. 2 pods × 5 = at most 10 connections to Postgres.
+  DB_MAX_CONNS: "5"
+  DB_MIN_CONNS: "1"
+---
+# ── Secret: the database address ─────────────────────────────
+# DATABASE_URL holds a password, so it goes in a Secret, not the
+# ConfigMap. (A local-only password, the same as in db/init.sql, so
+# it can be in git. On AKS this comes from Key Vault.)
+#
+# The host is postgres-0.postgres: the PRIMARY's own name from the
+# headless Service. Plain "postgres" could answer with a standby,
+# which is read-only — and auth writes (register).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: auth-db
+  namespace: todo
+stringData:
+  DATABASE_URL: postgres://auth:auth@postgres-0.postgres:5432/auth_db?sslmode=disable
+---
+# ── Deployment: the pods ─────────────────────────────────────
+# A Deployment keeps N identical pods running. Unlike the Postgres
+# StatefulSet, the pods have no own data and random names
+# (auth-6d4f9-xk2lp): any pod can answer any request, so one more or
+# one less doesn't matter. That is what "stateless" means.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+  namespace: todo
+spec:
+  # Two copies: if one pod dies (or is being replaced), the other
+  # keeps answering. Both may start at the same time — their
+  # migrations take a lock first (libs/go/postgres/migrate.go).
+  replicas: 2
+  selector:
+    matchLabels:
+      app: auth
+  template:
+    metadata:
+      labels:
+        app: auth
+    spec:
+      # Pod-level hardening — the same idea as in compose.yaml.
+      securityContext:
+        runAsNonRoot: true              # refuse to start if the image would run as root
+        seccompProfile:
+          type: RuntimeDefault          # block unusual system calls
+      containers:
+        - name: auth
+          # Built on your Mac and copied into the cluster by
+          # `make k8s-images` (the cluster has no access to your
+          # Docker images, and they are on no registry yet).
+          image: todo-auth:local
+          # Never = only use the copy already in the cluster, never try
+          # to download it. (Downloading would fail: it is on no
+          # registry. On AKS the images come from ACR, step 5.)
+          imagePullPolicy: Never
+
+          ports:
+            - name: http                # a name, so the probes and the Service can use it
+              containerPort: 8081
+
+          # All keys from the ConfigMap and both Secrets become
+          # environment variables — what the Go config package reads.
+          envFrom:
+            - configMapRef:
+                name: auth-config
+            - secretRef:
+                name: auth-db
+            - secretRef:
+                name: jwt
+
+          # ── Probes: Kubernetes asks the pod how it is doing ──
+          # startup: "have you finished starting?" — until it succeeds,
+          #   the other two probes are not run at all. The service only
+          #   answers HTTP after it reached its database and ran its
+          #   migrations, and it waits up to 60s for Postgres
+          #   (libs/go/postgres). Without this probe, liveness would
+          #   call a slow start "dead" after 30s and restart the
+          #   container. Here: up to 45 × 2s = 90s to start.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 45
+          # readiness: "may I send you traffic?" — /health/ready also
+          #   checks the database. Not ready → the Service skips this
+          #   pod (it is not restarted).
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+          # liveness: "are you still alive?" — /health checks only the
+          #   process, NOT the database. Failing 3 times in a row →
+          #   Kubernetes restarts the container. If it checked the
+          #   database, a short database outage would restart every
+          #   pod of every service at once, which helps nobody.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+
+          # cpu: no limit — bcrypt (register/login) needs bursts of CPU,
+          # and a CPU limit would slow every login down.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+
+          # Container-level hardening (the image already runs as user 65532).
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+# ── Service: the address auth:8081 ───────────────────────────
+# A normal (ClusterIP) Service, not headless like Postgres': one
+# virtual IP in front of BOTH pods, and Kubernetes spreads requests
+# across the ready ones. Callers don't care which pod answers.
+# Inside the cluster: http://auth:8081 (full name: auth.todo.svc.cluster.local).
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth
+  namespace: todo
+spec:
+  selector:
+    app: auth
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http

@@ -1,0 +1,49 @@
+# ============================================================
+# storageclass.yaml — what kind of disk our PersistentVolumeClaims get.
+#
+# A PersistentVolumeClaim (PVC) only says "I need 1Gi". The
+# StorageClass named in it decides HOW that disk is made:
+#
+#   provisioner        the program that creates the real disk
+#   reclaimPolicy      what happens to the disk when its PVC is deleted
+#   volumeBindingMode  when the disk is created
+#
+# Every cluster has a default class (minikube: "standard"), used by
+# any PVC that names none. We use our own, so the choice is written
+# down here instead of depending on the cluster's default — and so
+# we can pick reclaimPolicy: Retain (the default class uses Delete).
+#
+# A StorageClass belongs to the whole cluster, not to a namespace:
+# no "namespace:" line, and `kubectl get storageclass` needs no -n.
+#
+# The name: any app in the cluster can use a class, so it is named
+# after WHAT KIND OF DISK it gives, never after an app ("postgres-…")
+# or a project. AKS names its own classes the same way: managed-csi,
+# managed-csi-premium, azurefile-csi. Ours = minikube's "standard"
+# disk, but Retain → standard-retain.
+#
+# Local only: on AKS (step 5) the provisioner is Azure's disk driver
+# (disk.csi.azure.com) — and the database won't be in the cluster.
+# ============================================================
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: standard-retain
+
+# minikube's built-in provisioner: each disk is a folder inside the
+# minikube VM (under /tmp/hostpath-provisioner/). Check it exists:
+#   kubectl get storageclass standard   → PROVISIONER column
+provisioner: k8s.io/minikube-hostpath
+
+# Retain: deleting a PVC does NOT delete the disk. The PersistentVolume
+# stays, with STATUS "Released", and the data is still in it — a
+# safety net for a database. The price: you clean up yourself
+#   kubectl get pv
+#   kubectl delete pv <name>
+# (Delete, the default class's policy, removes the disk with the PVC.)
+reclaimPolicy: Retain
+
+# Immediate: create the disk as soon as the PVC exists. Clusters with
+# many nodes in several zones use WaitForFirstConsumer instead, so the
+# disk is made in the zone where the pod lands. One node: no difference.
+volumeBindingMode: Immediate

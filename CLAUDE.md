@@ -35,7 +35,8 @@ and the current step. Tick off steps there as they are completed.
   `AUTH_URL` (:8081), `/api/v1/todos/...` to `TODO_URL` (:8082) and `/api/v1/agent/...` to `AGENT_URL` (:8083)
 - `compose.yaml` — the whole system in containers (`make up` / `make ps` / `make logs` / `make down`): same ports and same Postgres volume as the native run, so only one of the two at a time
 - `Makefile` — `make db`, `make psql-auth`/`psql-todo`/`psql-agent`, `make db-stop`, `make svc SERVICE=todo CMD=test`, `make up`/`down`/`ps`/`logs` (compose)
-- `docs/` — roadmap and explanations (`docs/LOCAL_DEV.md`: how to run locally)
+- `deploy/k8s/` — Kubernetes manifests: plain YAML, no Kustomize/Helm (the owner learns those later); local cluster = minikube profile `todo` (`make k8s-up`/`k8s-apply`/`k8s-status`/`k8s-down`). The Makefile always uses `kubectl --context todo`
+- `docs/` — roadmap and explanations (`docs/LOCAL_DEV.md`: how to run locally, `docs/K8S_LOCAL.md`: the local cluster)
 
 ## Commands
 

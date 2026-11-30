@@ -30,7 +30,7 @@ Routing (via Gateway API; today `web/proxy.ts` does it): `/` → web, `/api/v1/a
 - **Auth**: start with HS256 (shared `JWT_SECRET`); later switch to RS256 where only auth-service holds the private key and publishes the public key at `/.well-known/jwks.json`.
 - **Agent routing**: agents-as-tools — the orchestrator is an LLM call whose tools are `delegate_to_todo_agent`, `delegate_to_planner_agent`, …
 - **Agent memory**: stored in Postgres (not in process memory), so any replica can serve any request.
-- **Kubernetes manifests**: plain YAML + Kustomize (`base/` + `overlays/local`, `overlays/aks`). No Helm for our own services.
+- **Kubernetes manifests**: plain YAML in `deploy/k8s/`, applied with `kubectl apply`. Kustomize (`base/` + overlays) only when local and AKS need different files (step 5). No Helm for our own services.
 - **Monitoring stack**: Helm charts for kube-prometheus-stack, Loki, Alloy (values files in `deploy/monitoring/`, versions pinned). OpenTelemetry + Tempo for traces.
 
 ## Steps
@@ -55,7 +55,11 @@ Routing (via Gateway API; today `web/proxy.ts` does it): `/` → web, `/api/v1/a
   - [x] 3c. `services/api` renamed to `services/todo` (port 8082, own database `todo_db`, db user `todo_svc`), now on the shared library, with tests against `todo_db_test`; existing todos copied with `make db-copy-todos`. web (`TODO_URL`) and the agent (`TODO_URL`, was `API_URL`) point at it; `proxy.ts` has one row per service and no catch-all. Bad input on update is a 400 and a non-UUID id a 404 (both were 500s).
   - [x] 3d. Clean-up: the old monolith tables (`users`, `todos`, `schema_migrations`) dropped from the admin `todo` database (by hand, after checking every row exists in `auth_db` / `todo_db`); the one-time `db-copy-*` targets removed; final docs pass. Released as `v0.3.0`.
 - [x] **3½. Compose for the whole system** — `compose.yaml` is back: `make up` builds and starts Postgres, auth, todo, agent and web as containers (`make ps` / `make logs` / `make down`). Same ports and the same Postgres volume as the native run, so one way at a time; inside compose the services find each other by service name (`postgres:5432`, `http://todo:8082`). The native run (one terminal per service, `docs/LOCAL_DEV.md`) stays the day-to-day way.
-- [ ] **4. Local Kubernetes** (kind or k3d) with Kustomize manifests
+- [ ] **4. Local Kubernetes** (minikube, own profile `todo`) with plain YAML manifests in `deploy/k8s/` — see `docs/K8S_LOCAL.md`. (minikube instead of kind/k3d: it was already installed; the manifests are the same for any cluster.)
+  - [x] 4a. Cluster + Postgres: `make k8s-up` / `k8s-apply` / `k8s-status` / `k8s-psql` / `k8s-down`; `namespace.yaml` (the `todo` namespace) and `postgres.yaml` (StatefulSet with 3 pods: primary postgres-0 + 2 streaming-replication standbys cloned by an init container; headless Service `postgres`; writes go to `postgres-0.postgres`), `storageclass.yaml` (`standard-retain`, reclaimPolicy Retain); `db/init.sql` becomes a ConfigMap in `make k8s-apply`.
+  - [ ] 4b. auth + todo in the cluster: load the images into minikube; Deployment + Service + ConfigMap each, `JWT_SECRET` as a Secret, liveness/readiness probes on `/health` and `/health/ready`.
+  - [ ] 4c. agent + web in the cluster (the agent's `OPENROUTER_API_KEY` as a Secret; web gets the three service addresses).
+  - [ ] 4d. One entry point for the browser (Gateway API / ingress), final docs, release `v0.4.0`.
 - [ ] **5. AKS** — ACR, AKS, Azure Postgres, Gateway API + cert-manager, Key Vault for secrets
 - [ ] **6. Observability** — Prometheus, Grafana, Loki, Alloy; `/metrics` per service; then Tempo traces
 - [ ] **7. CI/CD** — GitHub Actions with path filters, per-service image tags

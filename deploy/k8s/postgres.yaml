@@ -1,0 +1,274 @@
+# ============================================================
+# postgres.yaml — Postgres inside the LOCAL cluster: one primary
+# and two standbys that copy it (streaming replication).
+#
+# Local only: on AKS (step 5) the database is Azure Database for
+# PostgreSQL, a managed server outside the cluster, which does the
+# replication for us. This file exists to learn StatefulSets.
+#
+#   postgres-0   PRIMARY   the only one that accepts writes
+#   postgres-1   standby   a read-only copy, kept up to date
+#   postgres-2   standby   a read-only copy, kept up to date
+#
+# Why not just "replicas: 3"? Each pod gets its own empty disk, so
+# three plain Postgres pods would be three UNRELATED databases. The
+# standbys must instead start as a copy of the primary and then
+# follow it — that is what the init container below does.
+#
+# The objects in this file:
+#
+#   Secret       postgres-admin     passwords
+#   ConfigMap    postgres-scripts   the two shell scripts for replication
+#   Service      postgres           headless: one DNS name per pod
+#   StatefulSet  postgres           the three pods, each with its own disk
+#
+# Plus two that live elsewhere:
+#   - StorageClass standard-retain (storageclass.yaml): the kind of disk
+#   - ConfigMap postgres-init: db/init.sql, created by `make k8s-apply`
+#     straight from that file, so the SQL exists in one place only
+#
+# What this setup does NOT do: failover. If postgres-0 dies, the
+# StatefulSet restarts it (same name, same disk), and until then
+# nothing can write. Promoting a standby to primary automatically is
+# what operators like CloudNativePG or tools like Patroni add.
+#
+# Several objects in one file are separated by a line with "---".
+# ============================================================
+
+# ── Secret: the passwords ────────────────────────────────────
+# A Secret holds values that should not sit in a container spec.
+# These are local-only credentials (the same todo/todo as `make db`),
+# so having them in git is fine. Real secrets never go in git — on
+# AKS they come from Key Vault (step 5).
+# "stringData" lets us write plain text; Kubernetes stores it base64.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-admin
+  namespace: todo
+stringData:
+  POSTGRES_USER: todo
+  POSTGRES_PASSWORD: todo
+  POSTGRES_DB: todo
+  # The user the standbys log in with to copy the primary.
+  REPLICATION_PASSWORD: replicator
+---
+# ── ConfigMap: the two replication scripts ───────────────────
+# A ConfigMap holds files (or settings). Each key below becomes a
+# file when the ConfigMap is mounted into a container.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-scripts
+  namespace: todo
+data:
+  # Runs ONCE, on the PRIMARY only. It is mounted into
+  # /docker-entrypoint-initdb.d next to init.sql; the image runs those
+  # files only on an EMPTY disk — and only postgres-0 starts empty
+  # (the standbys' disks are filled with a copy first, see below).
+  # The image runs it with a temporary server, so psql just works.
+  replication.sh: |
+    # 1. A user that may only replicate, not read tables.
+    psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+      -c "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '$REPLICATION_PASSWORD'"
+    # 2. Let it connect from other pods. pg_hba.conf lists who may
+    #    connect; replication connections need their own line
+    #    ("all" databases does not include replication).
+    echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+
+  # Runs in the INIT CONTAINER of every pod, before Postgres starts.
+  # It makes a standby out of postgres-1 and postgres-2.
+  clone-from-primary.sh: |
+    set -e
+    # The pod's name is its hostname: postgres-0, postgres-1, …
+    # ${HOSTNAME##*-} cuts everything up to the last "-": the number.
+    ordinal="${HOSTNAME##*-}"
+
+    if [ "$ordinal" = "0" ]; then
+      echo "postgres-0 is the primary: nothing to copy"
+      exit 0
+    fi
+    if [ -s "$PGDATA/PG_VERSION" ]; then
+      echo "the disk already holds a database (a restart): keep it"
+      exit 0
+    fi
+
+    # postgres-0.postgres = the primary's own DNS name, thanks to the
+    # headless Service. Wait until it accepts connections over the
+    # network (during its first start it only listens locally).
+    until pg_isready -h postgres-0.postgres -U replicator; do
+      echo "waiting for the primary…"
+      sleep 2
+    done
+
+    # Copy the primary's whole data folder onto this pod's empty disk.
+    #   -R          also write the settings that make this a standby:
+    #               standby.signal + where the primary is
+    #   -X stream   include the changes made while copying
+    # The password comes from the PGPASSWORD environment variable.
+    mkdir -p "$PGDATA"
+    pg_basebackup -h postgres-0.postgres -U replicator -D "$PGDATA" -R -X stream -P
+
+    # This container runs as root; Postgres refuses a data folder that
+    # isn't owned by its own user "postgres" with permissions 700.
+    chown -R postgres:postgres /var/lib/postgresql
+    chmod 700 "$PGDATA"
+    echo "copied the primary: this pod starts as a standby"
+---
+# ── Service: headless, one DNS name per pod ──────────────────
+# Headless = clusterIP: None. It gets no virtual IP; DNS answers
+# with the pods' own IPs, and every pod gets its own name:
+#   postgres-0.postgres   postgres-1.postgres   postgres-2.postgres
+# (in full: postgres-0.postgres.todo.svc.cluster.local).
+# A StatefulSet names this Service in "serviceName" below.
+#
+# WRITES must go to postgres-0.postgres:5432 — the primary's own
+# name. Plain "postgres" answers with all three pods' IPs, and a
+# client picks one of them: often a read-only standby.
+#
+# clusterIP can't be changed on an existing Service: to switch an
+# old one, delete it first (kubectl -n todo delete service postgres).
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: todo
+spec:
+  clusterIP: None     # headless
+  selector:
+    app: postgres     # all three pods
+  ports:
+    - name: postgres
+      port: 5432        # the port of the Service
+      targetPort: 5432  # the port of the container behind it
+---
+# ── StatefulSet: the three pods and their disks ──────────────
+# We don't create pods by hand; a controller keeps them running:
+#   Deployment   for services WITHOUT own data (auth, todo, … later):
+#                any copy is as good as another
+#   StatefulSet  for things WITH own data, like a database: every pod
+#                has a fixed name (postgres-0, -1, -2) and always gets
+#                its own disk back after a restart
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: todo
+spec:
+  serviceName: postgres       # the headless Service: gives each pod its DNS name
+  replicas: 3                 # postgres-0 = primary, -1 and -2 = standbys
+
+  # OrderedReady (the default, written out to see it): pods start one
+  # at a time, 0 → 1 → 2, each only after the previous one is READY.
+  # So the primary is always up before a standby tries to copy it.
+  podManagementPolicy: OrderedReady
+
+  selector:
+    matchLabels:
+      app: postgres           # "the pods with this label are mine"
+  template:                   # the pod to create, three times
+    metadata:
+      labels:
+        app: postgres         # must match the selector above and the Service
+    spec:
+      # ── init container: runs to the end BEFORE the main container ──
+      # Same image, because it needs Postgres's tools (pg_basebackup).
+      initContainers:
+        - name: clone-from-primary
+          image: postgres:18-alpine
+          command: ["sh", "/scripts/clone-from-primary.sh"]
+          env:
+            # pg_basebackup reads the password from PGPASSWORD.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-admin
+                  key: REPLICATION_PASSWORD
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: scripts
+              mountPath: /scripts
+
+      containers:
+        - name: postgres
+          image: postgres:18-alpine   # same image as `make db` and compose
+
+          # The image's normal command, plus one setting: keep 128 MB of
+          # recent changes on the primary, so a standby that was briefly
+          # down can still catch up instead of needing a fresh copy.
+          args: ["postgres", "-c", "wal_keep_size=128MB"]
+
+          ports:
+            - name: postgres
+              containerPort: 5432
+
+          # All keys of the Secret become environment variables.
+          envFrom:
+            - secretRef:
+                name: postgres-admin
+
+          volumeMounts:
+            # The data. (Postgres 18+ expects the mount at /var/lib/postgresql.)
+            - name: data
+              mountPath: /var/lib/postgresql
+            # init.sql + replication.sh — run once, on an EMPTY disk only.
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+
+          # Readiness probe = the healthcheck from compose. Until it
+          # succeeds the Service sends no traffic to this pod, and
+          # `kubectl get pods` shows READY 0/1. "-h 127.0.0.1" checks
+          # the network port: during the very first start Postgres runs
+          # init.sql with networking switched off, and the pod must not
+          # count as ready then (the next pod would start too early).
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "todo", "-d", "todo"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+
+          # requests = what the pod is guaranteed; limits = the most it
+          # may use. cpu "100m" = a tenth of one CPU core.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+
+      volumes:
+        # One folder made of TWO ConfigMaps (a "projected" volume):
+        # init.sql from postgres-init + replication.sh from postgres-scripts.
+        - name: init
+          projected:
+            sources:
+              - configMap:
+                  name: postgres-init
+              - configMap:
+                  name: postgres-scripts
+                  items:
+                    - key: replication.sh
+                      path: replication.sh
+        # The scripts for the init container.
+        - name: scripts
+          configMap:
+            name: postgres-scripts
+
+  # One disk per pod: data-postgres-0, data-postgres-1, data-postgres-2.
+  # Created when its pod first starts and kept when the pod is deleted
+  # or the cluster stops. The request is a PersistentVolumeClaim
+  # ("I need 1Gi of standard-retain"); the StorageClass makes the disk.
+  #
+  # These settings can't be changed on an existing StatefulSet: to
+  # change them, delete the StatefulSet and its PVCs and apply again.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: standard-retain    # storageclass.yaml
+        accessModes: ["ReadWriteOnce"]   # mounted by one node at a time
+        resources:
+          requests:
+            storage: 1Gi

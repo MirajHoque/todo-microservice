@@ -41,7 +41,19 @@ type Config struct {
 	MaxConns    int32         // most connections the pool may open
 	MinConns    int32         // connections kept open even when idle
 	MaxConnIdle time.Duration // close a connection that was unused this long
+
+	// Wait: how long Connect keeps trying while the database is not
+	// reachable yet. 0 = try once and give up (what tests want).
+	//
+	// Why wait at all? On Kubernetes all pods start together, and a
+	// service is often up before its database. Without waiting it
+	// would exit, Kubernetes would restart it, and each restart waits
+	// longer than the last (10s, 20s, 40s … up to 5 minutes).
+	Wait time.Duration
 }
+
+// retryEvery is the pause between two attempts while waiting.
+const retryEvery = 2 * time.Second
 
 // DB wraps pgxpool.Pool so we can add methods to it.
 // All database operations in a service go through this type.
@@ -80,12 +92,29 @@ func Connect(ctx context.Context, cfg Config, log *slog.Logger) (*DB, error) {
 
 	// Ping verifies we can actually reach the database.
 	// This is the moment we find out if DATABASE_URL is wrong.
-	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	if err := pool.Ping(pingCtx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("postgres: ping failed: %w", err)
+	// While it fails, try again every 2s until cfg.Wait has passed.
+	deadline := time.Now().Add(cfg.Wait)
+	for attempt := 1; ; attempt++ {
+		pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = pool.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			break
+		}
+		if time.Now().Add(retryEvery).After(deadline) {
+			pool.Close()
+			return nil, fmt.Errorf("postgres: ping failed: %w", err)
+		}
+		log.Warn("database not reachable yet, retrying",
+			slog.String(logger.FieldError, err.Error()),
+			slog.Int("attempt", attempt),
+		)
+		select {
+		case <-time.After(retryEvery):
+		case <-ctx.Done(): // the caller gave up (cancelled ctx) while we wait
+			pool.Close()
+			return nil, fmt.Errorf("postgres: ping failed: %w", err)
+		}
 	}
 
 	log.Info("database connected",

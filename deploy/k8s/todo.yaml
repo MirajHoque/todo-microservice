@@ -1,0 +1,115 @@
+# ============================================================
+# todo.yaml — the todo service in the cluster (step 4b).
+#
+# The same four objects as auth.yaml (read that one first, it
+# explains each part):
+#
+#   ConfigMap   todo-config   settings that are NOT secret
+#   Secret      todo-db       how to reach its database
+#   Deployment  todo          two pods running the todo-todo image
+#   Service     todo          the fixed address todo:8082
+#
+# Plus the Secret "jwt" (JWT_SECRET), created by `make k8s-apply`
+# from services/auth/.env — the SAME secret auth uses: auth signs the
+# tokens with it, todo checks them with it.
+#
+# Note what is NOT here: any address of auth. todo never calls auth;
+# it only checks the token itself.
+# ============================================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: todo-config
+  namespace: todo
+data:
+  PORT: "8082"
+  ENV: production
+  LOG_LEVEL: info
+  LOG_FORMAT: json
+  DB_MAX_CONNS: "5"
+  DB_MIN_CONNS: "1"
+---
+# Writes go to the primary, postgres-0.postgres (see auth.yaml).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: todo-db
+  namespace: todo
+stringData:
+  DATABASE_URL: postgres://todo_svc:todo_svc@postgres-0.postgres:5432/todo_db?sslmode=disable
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: todo
+  namespace: todo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: todo
+  template:
+    metadata:
+      labels:
+        app: todo
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: todo
+          image: todo-todo:local        # loaded by `make k8s-images`
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8082
+          envFrom:
+            - configMapRef:
+                name: todo-config
+            - secretRef:
+                name: todo-db
+            - secretRef:
+                name: jwt
+          startupProbe:                 # finished starting? (up to 90s; until then no other probe)
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:               # database reachable? (else: no traffic)
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+          livenessProbe:                # process alive? (else: restart)
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: todo
+  namespace: todo
+spec:
+  selector:
+    app: todo
+  ports:
+    - name: http
+      port: 8082
+      targetPort: http

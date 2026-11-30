@@ -9,7 +9,7 @@ service: no `main.go`, no port, no `.env`. Services import it.
 | `middleware` | HTTP middleware: request id, per-request logger, access log, panic recovery, user id in the request context |
 | `jwtauth` | **Checks** JWTs (`Verifier`) and protects routes (`Verifier.Middleware`) |
 | `respond` | JSON responses; the error shape `{"error", "request_id"}` every service uses |
-| `postgres` | Connection pool (`Connect`) and the migration runner (`Migrate`) — no SQL about any table |
+| `postgres` | Connection pool (`Connect`, can wait for the database with `Wait`) and the migration runner (`Migrate`, takes an advisory lock so several copies of a service can start at once) — no SQL about any table |
 | `health` | The two health endpoints: `GET /health` and `GET /health/ready` |
 
 ## The rule: generic only

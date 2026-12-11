@@ -195,10 +195,14 @@ k8s-images:
 #     object as YAML; `apply -f -` reads that YAML and applies it (so
 #     re-running updates it instead of failing with "already exists").
 #     - ConfigMap postgres-init  ← db/init.sql
-#     - Secret jwt               ← the JWT_SECRET line of services/auth/.env
-#     - Secret openrouter        ← the OPENROUTER_API_KEY line of services/agent/.env
-#     The secrets go through a pipe (--from-env-file=/dev/stdin), so
-#     they never appear on a command line or in git.
+#     - Secret jwt               ← the JWT_SECRET line of services/auth/.env.
+#       That line is copied into a short-lived file, .k8s-jwt.env
+#       (git-ignored), which `trap … EXIT` deletes as soon as the
+#       command ends, even when it fails. So the secret never appears on
+#       a command line or in git. (Not a pipe via /dev/stdin: that path
+#       only exists on Mac/Linux, and kubectl on Windows can't open it.)
+#     - Secret openrouter        ← the OPENROUTER_API_KEY line of services/agent/.env,
+#       the same way, through .k8s-openrouter.env.
 #  3. Every YAML file in deploy/k8s/.
 #  4. Wait for Postgres, then for each service.
 k8s-apply:
@@ -211,8 +215,12 @@ k8s-apply:
 		{ echo "✗ services/agent/.env has no OPENROUTER_API_KEY (see services/agent/README.md)"; exit 1; }
 	@$(KUBECTL) apply -f $(K8S_DIR)/namespace.yaml
 	@$(KUBECTL) -n todo create configmap postgres-init --from-file=init.sql=db/init.sql --dry-run=client -o yaml | $(KUBECTL) apply -f -
-	@grep '^JWT_SECRET=' services/auth/.env | $(KUBECTL) -n todo create secret generic jwt --from-env-file=/dev/stdin --dry-run=client -o yaml | $(KUBECTL) apply -f -
-	@grep '^OPENROUTER_API_KEY=' services/agent/.env | $(KUBECTL) -n todo create secret generic openrouter --from-env-file=/dev/stdin --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@trap 'rm -f .k8s-jwt.env' EXIT; \
+	grep '^JWT_SECRET=' services/auth/.env > .k8s-jwt.env && \
+	$(KUBECTL) -n todo create secret generic jwt --from-env-file=.k8s-jwt.env --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@trap 'rm -f .k8s-openrouter.env' EXIT; \
+	grep '^OPENROUTER_API_KEY=' services/agent/.env > .k8s-openrouter.env && \
+	$(KUBECTL) -n todo create secret generic openrouter --from-env-file=.k8s-openrouter.env --dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@$(KUBECTL) apply -f $(K8S_DIR)/
 	@$(KUBECTL) -n todo rollout status statefulset/postgres --timeout=300s
 	@for svc in $(K8S_SERVICES); do $(KUBECTL) -n todo rollout status deployment/$$svc --timeout=180s || exit 1; done

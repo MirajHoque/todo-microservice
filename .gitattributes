@@ -1,0 +1,14 @@
+# ============================================================
+# .gitattributes — how git treats line endings, on every machine.
+#
+# Mac/Linux end lines with LF (\n), Windows with CRLF (\r\n). With
+# core.autocrlf=true (common on Windows) git would write CRLF files
+# on checkout. Our shell scripts run on Linux (in containers and in
+# the cluster, e.g. the ones inside deploy/k8s/postgres.yaml), and
+# bash fails on the extra \r ("$'\r': command not found").
+#
+#   text=auto  git decides what is text (binary files are left alone)
+#   eol=lf     text files always get LF, also on Windows — this
+#              overrides each machine's own core.autocrlf setting
+# ============================================================
+* text=auto eol=lf

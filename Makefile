@@ -188,8 +188,11 @@ k8s-images:
 #     re-running updates it instead of failing with "already exists").
 #     - ConfigMap postgres-init  ← db/init.sql
 #     - Secret jwt               ← the JWT_SECRET line of services/auth/.env.
-#       It goes through a pipe (--from-env-file=/dev/stdin), so the
-#       secret never appears on a command line or in git.
+#       That line is copied into a short-lived file, .k8s-jwt.env
+#       (git-ignored), which `trap … EXIT` deletes as soon as the
+#       command ends, even when it fails. So the secret never appears on
+#       a command line or in git. (Not a pipe via /dev/stdin: that path
+#       only exists on Mac/Linux, and kubectl on Windows can't open it.)
 #  3. Every YAML file in deploy/k8s/.
 #  4. Wait for Postgres, then for each service.
 k8s-apply:
@@ -200,7 +203,9 @@ k8s-apply:
 	@grep -q '^JWT_SECRET=' services/auth/.env || { echo "✗ services/auth/.env has no JWT_SECRET (see services/auth/README.md)"; exit 1; }
 	@$(KUBECTL) apply -f $(K8S_DIR)/namespace.yaml
 	@$(KUBECTL) -n todo create configmap postgres-init --from-file=init.sql=db/init.sql --dry-run=client -o yaml | $(KUBECTL) apply -f -
-	@grep '^JWT_SECRET=' services/auth/.env | $(KUBECTL) -n todo create secret generic jwt --from-env-file=/dev/stdin --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@trap 'rm -f .k8s-jwt.env' EXIT; \
+	grep '^JWT_SECRET=' services/auth/.env > .k8s-jwt.env && \
+	$(KUBECTL) -n todo create secret generic jwt --from-env-file=.k8s-jwt.env --dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@$(KUBECTL) apply -f $(K8S_DIR)/
 	@$(KUBECTL) -n todo rollout status statefulset/postgres --timeout=300s
 	@for svc in $(K8S_SERVICES); do $(KUBECTL) -n todo rollout status deployment/$$svc --timeout=180s || exit 1; done
